@@ -123,7 +123,7 @@ def analyze_market(symbol):
             "direction": "PUT",
             "rsi": rsi,
             "price": prices[-1]
-        }
+      }    
 
     return None
 
