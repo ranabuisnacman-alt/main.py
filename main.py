@@ -1,7 +1,6 @@
-
 import os
-import asyncio
 import logging
+import asyncio
 import requests
 import pandas as pd
 
@@ -15,18 +14,20 @@ from telegram.ext import (
     ContextTypes
 )
 
-# =====================================
-# SETTINGS
-# =====================================
+# ================= CONFIG =================
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-API_KEY = os.getenv("TWELVE_DATA_KEY")
+TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_KEY")
+
+API_URL = "https://api.twelvedata.com/time_series"
 
 PKT = ZoneInfo("Asia/Karachi")
 NY = ZoneInfo("America/New_York")
 
-API_URL = "https://api.twelvedata.com"
+TIMEFRAME = "1min"
+EXPIRY_MINUTES = 2
 
+# 28 Real Forex pairs
 PAIRS = [
     "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD",
     "USD/CAD", "USD/CHF", "NZD/USD",
@@ -34,19 +35,17 @@ PAIRS = [
     "EUR/GBP", "EUR/JPY", "EUR/CHF", "EUR/AUD",
     "EUR/CAD", "EUR/NZD",
 
-    "GBP/JPY", "GBP/CHF", "GBP/AUD",
-    "GBP/CAD", "GBP/NZD",
+    "GBP/JPY", "GBP/CHF", "GBP/AUD", "GBP/CAD",
+    "GBP/NZD",
 
     "AUD/JPY", "AUD/NZD", "AUD/CAD", "AUD/CHF",
 
-    "CAD/JPY", "CAD/CHF", "CHF/JPY",
+    "CAD/JPY", "CAD/CHF",
 
-    "NZD/JPY", "NZD/CAD", "NZD/CHF"
+    "NZD/JPY", "NZD/CAD", "NZD/CHF",
+
+    "CHF/JPY"
 ]
-
-OUTPUT_SIZE = 80
-MAX_CANDLE_AGE_SECONDS = 90
-MIN_SECONDS_BEFORE_ENTRY = 20
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -56,336 +55,267 @@ logging.basicConfig(
 # httpx logs request URLs, which contain the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-logger = logging.getLogger(__name__)
+# ================= MARKET STATUS =================
 
-
-# =====================================
-# MARKET HOURS
-# =====================================
-
-def forex_market_open():
+def real_market_open():
 
     now = datetime.now(NY)
-    weekday = now.weekday()
 
-    # Saturday: closed
+    weekday = now.weekday()
+    current_time = now.time()
+
+    # Saturday closed
     if weekday == 5:
         return False
 
-    # Sunday: opens at 5 PM New York
+    # Sunday opens at 5 PM New York
     if weekday == 6:
-        return now.hour >= 17
+        return current_time >= datetime.strptime(
+            "17:00", "%H:%M"
+        ).time()
 
-    # Friday: closes at 5 PM New York
+    # Friday closes at 5 PM New York
     if weekday == 4:
-        return now.hour < 17
+        return current_time < datetime.strptime(
+            "17:00", "%H:%M"
+        ).time()
 
     return True
 
 
-# =====================================
-# FETCH ALL 28 PAIRS
-# =====================================
+# ================= GET MARKET DATA =================
 
-def get_all_candles():
+def get_pair_data(pair):
 
-    params = {
-        "symbol": ",".join(PAIRS),
-        "interval": "1min",
-        "outputsize": OUTPUT_SIZE,
-        "timezone": "UTC",
-        "apikey": API_KEY
-    }
-
-    response = requests.get(
-        f"{API_URL}/time_series",
-        params=params,
-        timeout=30
-    )
-
-    response.raise_for_status()
-
-    data = response.json()
-
-    if not isinstance(data, dict):
-        raise Exception("Invalid API response")
-
-    if data.get("status") == "error":
-        raise Exception(
-            data.get("message", "Twelve Data API error")
+    try:
+        response = requests.get(
+            API_URL,
+            params={
+                "symbol": pair,
+                "interval": TIMEFRAME,
+                "outputsize": 100,
+                "apikey": TWELVE_DATA_KEY,
+                "timezone": "UTC"
+            },
+            timeout=15
         )
 
-    return data
+        data = response.json()
 
-
-# =====================================
-# VALIDATE AND ANALYZE ONE PAIR
-# =====================================
-
-def analyze_pair(pair_data):
-
-    if not isinstance(pair_data, dict):
-        raise Exception("Invalid pair response")
-
-    if pair_data.get("status") != "ok":
-        raise Exception(
-            pair_data.get("message", "Pair data unavailable")
-        )
-
-    values = pair_data.get("values")
-
-    if not isinstance(values, list) or len(values) < 30:
-        raise Exception("Insufficient candle history")
-
-    df = pd.DataFrame(values)
-
-    required_columns = [
-        "datetime", "open", "high", "low", "close"
-    ]
-
-    if not all(col in df.columns for col in required_columns):
-        raise Exception("Missing candle fields")
-
-    for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce"
-        )
-
-    df["datetime"] = pd.to_datetime(
-        df["datetime"],
-        utc=True,
-        errors="coerce"
-    )
-
-    df = df.dropna(
-        subset=required_columns
-    )
-
-    df = df.sort_values("datetime").reset_index(drop=True)
-
-    if len(df) < 30:
-        raise Exception("Not enough valid candles")
-
-    now_utc = datetime.now(timezone.utc)
-
-    # Last fully completed one-minute candle
-    current_minute = now_utc.replace(
-        second=0,
-        microsecond=0
-    )
-
-    last_completed_start = (
-        current_minute - timedelta(minutes=1)
-    )
-
-    df = df[
-        df["datetime"] <= last_completed_start
-    ].copy()
-
-    if len(df) < 30:
-        raise Exception("Not enough completed candles")
-
-    latest = df.iloc[-1]
-
-    # Candle timestamp represents its opening time.
-    # Add one minute to get its closing time.
-    candle_close_time = (
-        latest["datetime"].to_pydatetime()
-        + timedelta(minutes=1)
-    )
-
-    candle_age = (
-        now_utc - candle_close_time
-    ).total_seconds()
-
-    if candle_age < 0:
-        raise Exception("Candle is not completed")
-
-    if candle_age > MAX_CANDLE_AGE_SECONDS:
-        raise Exception("Market data is stale")
-
-    # =================================
-    # EMA 9 AND EMA 21
-    # =================================
-
-    df["ema9"] = df["close"].ewm(
-        span=9,
-        adjust=False
-    ).mean()
-
-    df["ema21"] = df["close"].ewm(
-        span=21,
-        adjust=False
-    ).mean()
-
-    # =================================
-    # RSI - WILDER METHOD
-    # =================================
-
-    delta = df["close"].diff()
-
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(
-        alpha=1 / 14,
-        adjust=False,
-        min_periods=14
-    ).mean()
-
-    avg_loss = loss.ewm(
-        alpha=1 / 14,
-        adjust=False,
-        min_periods=14
-    ).mean()
-
-    current_gain = avg_gain.iloc[-1]
-    current_loss = avg_loss.iloc[-1]
-
-    if pd.isna(current_gain) or pd.isna(current_loss):
-        raise Exception("RSI unavailable")
-
-    if current_gain == 0 and current_loss == 0:
-        rsi = 50.0
-
-    elif current_loss == 0:
-        rsi = 100.0
-
-    elif current_gain == 0:
-        rsi = 0.0
-
-    else:
-        rs = current_gain / current_loss
-        rsi = 100 - (100 / (1 + rs))
-
-    current = df.iloc[-1]
-    previous = df.iloc[-2]
-
-    direction = None
-
-    # =================================
-    # CALL CONDITIONS
-    # =================================
-
-    if (
-        current["ema9"] > current["ema21"]
-        and 52 <= rsi <= 65
-        and current["close"] > current["open"]
-        and current["close"] > previous["high"]
-    ):
-        direction = "CALL"
-
-    # =================================
-    # PUT CONDITIONS
-    # =================================
-
-    elif (
-        current["ema9"] < current["ema21"]
-        and 35 <= rsi <= 48
-        and current["close"] < current["open"]
-        and current["close"] < previous["low"]
-    ):
-        direction = "PUT"
-
-    if direction is None:
-        return None
-
-    return {
-        "direction": direction,
-        "rsi": round(float(rsi), 2),
-        "strength": abs(float(rsi) - 50),
-        "candle_time": latest["datetime"]
-    }
-
-
-# =====================================
-# SCAN ALL 28 PAIRS
-# =====================================
-
-def scan_market():
-
-    if not forex_market_open():
-        return None, "MARKET_CLOSED"
-
-    data = get_all_candles()
-
-    signals = []
-    failed_pairs = []
-
-    for pair in PAIRS:
-
-        pair_data = data.get(pair)
-
-        try:
-
-            if pair_data is None:
-                raise Exception("Pair missing from API response")
-
-            result = analyze_pair(pair_data)
-
-            if result:
-                result["pair"] = pair
-                signals.append(result)
-
-        except Exception as e:
-
-            logger.warning(
-                "%s skipped: %s",
+        if "values" not in data:
+            logging.warning(
+                "Data error for %s: %s",
                 pair,
-                str(e)
+                data.get("message", "No candle data")
+            )
+            return None
+
+        df = pd.DataFrame(data["values"])
+
+        df["datetime"] = pd.to_datetime(
+            df["datetime"], utc=True
+        )
+
+        for column in ["open", "high", "low", "close"]:
+            df[column] = pd.to_numeric(
+                df[column], errors="coerce"
             )
 
-            failed_pairs.append(pair)
+        df = df.dropna().sort_values("datetime")
 
-    # Fail safely if any pair was not checked properly
-    if failed_pairs:
+        # Use completed candles only
+        now_utc = datetime.now(timezone.utc)
 
-        logger.warning(
-            "Incomplete scan. Failed pairs: %s",
-            ", ".join(failed_pairs)
+        cutoff = pd.Timestamp(
+            now_utc - timedelta(seconds=60)
         )
 
-        return None, "INCOMPLETE_SCAN"
+        df = df[df["datetime"] <= cutoff]
 
-    if not forex_market_open():
+        if len(df) < 30:
+            return None
+
+        # Reject old data
+        latest_candle = df.iloc[-1]["datetime"]
+
+        if (
+            pd.Timestamp(now_utc) - latest_candle
+        ).total_seconds() > 150:
+            return None
+
+        return df.reset_index(drop=True)
+
+    except Exception as error:
+        # The message can include the request URL, which contains the API key
+        logging.error("%s data error: %s", pair, type(error).__name__)
+        return None
+
+
+# ================= TECHNICAL ANALYSIS =================
+
+def analyze_pair(pair, df):
+
+    try:
+        close = df["close"]
+
+        # EMA
+        df["EMA9"] = close.ewm(
+            span=9, adjust=False
+        ).mean()
+
+        df["EMA21"] = close.ewm(
+            span=21, adjust=False
+        ).mean()
+
+        # RSI using Wilder smoothing
+        delta = close.diff()
+
+        gain = delta.clip(lower=0)
+        loss = -delta.clip(upper=0)
+
+        avg_gain = gain.ewm(
+            alpha=1/14,
+            adjust=False,
+            min_periods=14
+        ).mean()
+
+        avg_loss = loss.ewm(
+            alpha=1/14,
+            adjust=False,
+            min_periods=14
+        ).mean()
+
+        rs = avg_gain / avg_loss.replace(0, float("nan"))
+
+        df["RSI"] = 100 - (100 / (1 + rs))
+
+        last = df.iloc[-1]
+        previous = df.iloc[-2]
+
+        rsi = last["RSI"]
+
+        if pd.isna(rsi):
+            return None
+
+        bullish_candle = last["close"] > last["open"]
+        bearish_candle = last["close"] < last["open"]
+
+        # CALL conditions
+        if (
+            last["EMA9"] > last["EMA21"]
+            and 52 <= rsi <= 68
+            and bullish_candle
+            and last["close"] > previous["close"]
+        ):
+
+            strength = (
+                abs(last["EMA9"] - last["EMA21"])
+                / last["close"] * 10000
+            ) + abs(rsi - 50)
+
+            return {
+                "pair": pair,
+                "direction": "CALL",
+                "rsi": round(rsi, 2),
+                "strength": strength
+            }
+
+        # PUT conditions
+        if (
+            last["EMA9"] < last["EMA21"]
+            and 32 <= rsi <= 48
+            and bearish_candle
+            and last["close"] < previous["close"]
+        ):
+
+            strength = (
+                abs(last["EMA9"] - last["EMA21"])
+                / last["close"] * 10000
+            ) + abs(50 - rsi)
+
+            return {
+                "pair": pair,
+                "direction": "PUT",
+                "rsi": round(rsi, 2),
+                "strength": strength
+            }
+
+        return None
+
+    except Exception as error:
+        logging.error(
+            "%s analysis error: %s", pair, error
+        )
+        return None
+
+
+# ================= SCAN REAL FOREX =================
+
+async def scan_real_market():
+
+    if not real_market_open():
         return None, "MARKET_CLOSED"
 
-    if not signals:
-        return None, "NO_SIGNAL"
+    semaphore = asyncio.Semaphore(3)
+    missing = []
 
-    # Choose strongest qualifying setup
-    signals.sort(
-        key=lambda item: item["strength"],
-        reverse=True
+    async def scan_one(pair):
+
+        async with semaphore:
+            df = await asyncio.to_thread(
+                get_pair_data, pair
+            )
+
+            if df is None:
+                missing.append(pair)
+                return None
+
+            return analyze_pair(pair, df)
+
+    results = await asyncio.gather(
+        *[scan_one(pair) for pair in PAIRS]
     )
 
-    return signals[0], "OK"
+    signals = [
+        signal for signal in results
+        if signal is not None
+    ]
+
+    if not signals:
+        # Missing data must not look like "the market has no setup"
+        if missing:
+            return None, "INCOMPLETE_SCAN"
+        return None, "NO_SIGNAL"
+
+    # Strongest available signal
+    best_signal = max(
+        signals,
+        key=lambda item: item["strength"]
+    )
+
+    return best_signal, "OK"
 
 
-# =====================================
-# TELEGRAM START
-# =====================================
+# ================= TELEGRAM COMMANDS =================
 
 async def start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
 
-    await update.message.reply_text(
-        "Forex Signal Bot Connected!\n\n"
-        "Broker: Quotex\n"
-        "Market: Real Forex\n"
-        "OTC: OFF\n"
-        "Timeframe: 1 Minute\n"
-        "Expiry: 1 Minute\n\n"
-        "Signal ke liye /signal bhejein."
+    message = (
+        "السلام علیکم!\n\n"
+        "Quotex Real Forex Signal Bot فعال ہے۔\n\n"
+        "📊 مارکیٹ: Real Forex\n"
+        "⏱ چارٹ ٹائم فریم: 1 منٹ\n"
+        "⏳ ٹریڈ ایکسپائری: 2 منٹ\n"
+        "📈 سگنل: CALL / PUT\n\n"
+        "سگنل لینے کے لیے /real لکھیں۔\n"
+        "OTC اس بوٹ میں شامل نہیں ہے۔"
     )
 
+    await update.message.reply_text(message)
 
-# =====================================
-# HELP
-# =====================================
 
 async def help_command(
     update: Update,
@@ -393,181 +323,89 @@ async def help_command(
 ):
 
     await update.message.reply_text(
-        "Available Commands:\n\n"
-        "/start - Start bot\n"
-        "/signal - Scan 28 Forex pairs\n"
-        "/help - Help"
+        "📌 بوٹ کمانڈز:\n\n"
+        "/start - بوٹ شروع کریں\n"
+        "/real - Real Forex سگنل حاصل کریں\n"
+        "/help - مدد\n\n"
+        "صرف Real Forex مارکیٹ اسکین ہوتی ہے۔"
     )
 
 
-# =====================================
-# SIGNAL COMMAND
-# =====================================
-
-async def signal(
+async def real_signal(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
 
-    message = await update.message.reply_text(
-        "28 Forex pairs scan ho rahe hain...\n"
-        "Please wait."
+    status_message = await update.message.reply_text(
+        "🔎 Real Forex کے 28 پیئرز اسکین ہو رہے ہیں...\n"
+        "براہِ کرم انتظار کریں۔"
     )
 
-    try:
+    signal, status = await scan_real_market()
 
-        # Run blocking API and analysis work separately
-        result, status = await asyncio.to_thread(
-            scan_market
+    if status == "MARKET_CLOSED":
+
+        await status_message.edit_text(
+            "⛔ Real Forex مارکیٹ بند ہے۔\n"
+            "مارکیٹ کھلنے پر دوبارہ /real لکھیں۔"
         )
+        return
 
-        if status == "MARKET_CLOSED":
+    if status == "INCOMPLETE_SCAN":
 
-            await message.edit_text(
-                "FOREX MARKET CLOSED\n\n"
-                "Real Forex market band hai.\n"
-                "Koi signal nahi diya jayega."
-            )
-
-            return
-
-        if status == "INCOMPLETE_SCAN":
-
-            await message.edit_text(
-                "SCAN INCOMPLETE\n\n"
-                "Tamam 28 pairs ka valid data nahi mila.\n"
-                "Koi signal nahi diya gaya.\n\n"
-                "API credits aur pair availability check karein."
-            )
-
-            return
-
-        if status == "NO_SIGNAL":
-
-            await message.edit_text(
-                "NO SIGNAL\n\n"
-                "Tamam 28 pairs ka scan complete hua.\n"
-                "Filhal clear setup nahi mila."
-            )
-
-            return
-
-        # Recheck market after scan
-        if not forex_market_open():
-
-            await message.edit_text(
-                "Market closed.\n"
-                "Signal cancel kar diya gaya."
-            )
-
-            return
-
-        # =================================
-        # ENTRY TIME CHECK
-        # =================================
-
-        now = datetime.now(PKT)
-
-        seconds_left = 60 - now.second
-
-        if seconds_left < MIN_SECONDS_BEFORE_ENTRY:
-
-            await message.edit_text(
-                "SIGNAL CANCELLED\n\n"
-                "Entry ka waqt bohat qareeb hai.\n"
-                "Naye minute mein dobara /signal bhejein."
-            )
-
-            return
-
-        entry = now.replace(
-            second=0,
-            microsecond=0
-        ) + timedelta(minutes=1)
-
-        expiry = entry + timedelta(minutes=1)
-
-        # Check selected candle has not become too old
-        now_utc = datetime.now(timezone.utc)
-
-        candle_close = (
-            result["candle_time"].to_pydatetime()
-            + timedelta(minutes=1)
+        await status_message.edit_text(
+            "⚠️ اسکین مکمل نہیں ہوا: تمام 28 پیئرز کا ڈیٹا نہیں ملا۔\n"
+            "Twelve Data کے API credits چیک کریں۔"
         )
+        return
 
-        age = (
-            now_utc - candle_close
-        ).total_seconds()
+    if status == "NO_SIGNAL":
 
-        if age < 0 or age > MAX_CANDLE_AGE_SECONDS:
-
-            await message.edit_text(
-                "SIGNAL CANCELLED\n\n"
-                "Selected pair ka data purana ho gaya.\n"
-                "Dobara /signal bhejein."
-            )
-
-            return
-
-        direction = result["direction"]
-
-        emoji = (
-            "🟢" if direction == "CALL"
-            else "🔴"
+        await status_message.edit_text(
+            "⚠️ فی الحال کوئی مضبوط سگنل نہیں ملا۔\n"
+            "غلط یا کمزور سگنل دینے کے بجائے "
+            "مزید انتظار کریں۔"
         )
+        return
 
-        signal_text = (
-            "📊 QUOTEX FOREX SIGNAL\n\n"
-            f"Pair: {result['pair']}\n"
-            f"Direction: {emoji} {direction}\n"
-            "Market: REAL FOREX\n"
-            "OTC: OFF\n"
-            "Timeframe: 1 Minute\n"
-            "Expiry: 1 Minute\n\n"
-            f"Entry Time: {entry.strftime('%I:%M:%S %p')} PKT\n"
-            f"Expiry Time: {expiry.strftime('%I:%M:%S %p')} PKT\n\n"
-            f"RSI: {result['rsi']}\n\n"
-            "Data Source: Twelve Data\n"
-            "⚠️ Quotex chart par price aur direction "
-            "khud confirm karein.\n"
-            "Yeh guaranteed signal nahi hai."
+    # Entry time: next full minute in Pakistan
+    now = datetime.now(PKT)
+
+    entry = now.replace(
+        second=0,
+        microsecond=0
+    ) + timedelta(minutes=1)
+
+    expiry = entry + timedelta(
+        minutes=EXPIRY_MINUTES
+    )
+
+    # Avoid sending a signal with a stale entry time
+    if entry <= datetime.now(PKT):
+        await status_message.edit_text(
+            "⚠️ اسکین میں تاخیر ہوئی۔ دوبارہ /real لکھیں۔"
         )
+        return
 
-        await message.edit_text(signal_text)
+    message = (
+        "📊 QUOTEX REAL FOREX SIGNAL\n\n"
+        f"💱 Pair: {signal['pair']}\n"
+        f"📈 Direction: {signal['direction']}\n"
+        f"⏱ Chart: 1 Minute\n"
+        f"⏳ Expiry: 2 Minutes\n\n"
+        f"🕒 Entry Time: {entry.strftime('%I:%M:%S %p')}\n"
+        f"🕒 Expiry Time: {expiry.strftime('%I:%M:%S %p')}\n"
+        f"📉 RSI: {signal['rsi']}\n\n"
+        "⚠️ نوٹ: یہ Twelve Data کے مارکیٹ ڈیٹا پر "
+        "مبنی تجزیہ ہے، Quotex کا براہِ راست پرائیویٹ "
+        "فیڈ نہیں۔ ٹریڈ سے پہلے Quotex چارٹ پر قیمت "
+        "اور سمت کی تصدیق کریں۔"
+    )
 
-    except requests.exceptions.Timeout:
-
-        logger.exception("API timeout")
-
-        await message.edit_text(
-            "API TIMEOUT\n\n"
-            "Twelve Data se jawab nahi mila.\n"
-            "Kuch der baad dobara try karein."
-        )
-
-    except requests.exceptions.RequestException:
-
-        logger.exception("API connection error")
-
-        await message.edit_text(
-            "API CONNECTION ERROR\n\n"
-            "Internet ya Twelve Data API check karein."
-        )
-
-    except Exception:
-
-        logger.exception("Unexpected signal error")
-
-        await message.edit_text(
-            "SIGNAL SCAN ERROR\n\n"
-            "Scan complete nahi ho saka.\n"
-            "Railway logs check karein."
-        )
+    await status_message.edit_text(message)
 
 
-# =====================================
-# MAIN
-# =====================================
+# ================= MAIN =================
 
 def main():
 
@@ -576,7 +414,7 @@ def main():
             "TELEGRAM_BOT_TOKEN environment variable missing"
         )
 
-    if not API_KEY:
+    if not TWELVE_DATA_KEY:
         raise ValueError(
             "TWELVE_DATA_KEY environment variable missing"
         )
@@ -596,10 +434,10 @@ def main():
     )
 
     app.add_handler(
-        CommandHandler("signal", signal)
+        CommandHandler("real", real_signal)
     )
 
-    logger.info("Forex Signal Bot starting...")
+    logging.info("Real Forex Telegram Bot Started")
 
     app.run_polling()
 
