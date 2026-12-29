@@ -53,6 +53,9 @@ logging.basicConfig(
     level=logging.INFO
 )
 
+# httpx logs request URLs, which contain the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 
