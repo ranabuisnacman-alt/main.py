@@ -1,445 +1,261 @@
 import os
-import logging
+import re
 import asyncio
-import requests
-import pandas as pd
-
-from datetime import datetime, timedelta, timezone
+import logging
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import requests
+import pandas as pd
 from telegram import Update
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    ContextTypes
-)
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-# ================= CONFIG =================
-
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_KEY")
-
-API_URL = "https://api.twelvedata.com/time_series"
-
+# Railway Variables:
+# OTC_BOT_TOKEN = your new Telegram bot token
+# OTC_API_KEY   = your OTCFeed API key (already saved)
+BOT_TOKEN = os.getenv("OTC_BOT_TOKEN")
+API_KEY = os.getenv("OTC_API_KEY")
+API_BASE = "https://otcfeed.com"
 PKT = ZoneInfo("Asia/Karachi")
-NY = ZoneInfo("America/New_York")
-
-TIMEFRAME = "1min"
-EXPIRY_MINUTES = 2
-
-# 28 Real Forex pairs
-PAIRS = [
-    "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD",
-    "USD/CAD", "USD/CHF", "NZD/USD",
-
-    "EUR/GBP", "EUR/JPY", "EUR/CHF", "EUR/AUD",
-    "EUR/CAD", "EUR/NZD",
-
-    "GBP/JPY", "GBP/CHF", "GBP/AUD", "GBP/CAD",
-    "GBP/NZD",
-
-    "AUD/JPY", "AUD/NZD", "AUD/CAD", "AUD/CHF",
-
-    "CAD/JPY", "CAD/CHF",
-
-    "NZD/JPY", "NZD/CAD", "NZD/CHF",
-
-    "CHF/JPY"
-]
 
 logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s",
     level=logging.INFO
 )
-
 # httpx logs request URLs, which contain the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("quotex-otc-bot")
 
-# ================= MARKET STATUS =================
-
-def real_market_open():
-
-    now = datetime.now(NY)
-
-    weekday = now.weekday()
-    current_time = now.time()
-
-    # Saturday closed
-    if weekday == 5:
-        return False
-
-    # Sunday opens at 5 PM New York
-    if weekday == 6:
-        return current_time >= datetime.strptime(
-            "17:00", "%H:%M"
-        ).time()
-
-    # Friday closes at 5 PM New York
-    if weekday == 4:
-        return current_time < datetime.strptime(
-            "17:00", "%H:%M"
-        ).time()
-
-    return True
+if not BOT_TOKEN:
+    raise RuntimeError("Missing Railway variable: OTC_BOT_TOKEN")
+if not API_KEY:
+    raise RuntimeError("Missing Railway variable: OTC_API_KEY")
 
 
-# ================= GET MARKET DATA =================
+class OTCFeedError(Exception):
+    pass
 
-def get_pair_data(pair):
 
+def api_get(path: str, params: dict | None = None) -> dict:
+    """Call OTCFeed from the server; never expose the API key to Telegram."""
     try:
         response = requests.get(
-            API_URL,
-            params={
-                "symbol": pair,
-                "interval": TIMEFRAME,
-                "outputsize": 100,
-                "apikey": TWELVE_DATA_KEY,
-                "timezone": "UTC"
-            },
-            timeout=15
+            f"{API_BASE}{path}",
+            params=params or {},
+            headers={"Authorization": f"Bearer {API_KEY}"},
+            timeout=15,
         )
-
-        data = response.json()
-
-        if "values" not in data:
-            logging.warning(
-                "Data error for %s: %s",
-                pair,
-                data.get("message", "No candle data")
-            )
-            return None
-
-        df = pd.DataFrame(data["values"])
-
-        df["datetime"] = pd.to_datetime(
-            df["datetime"], utc=True
-        )
-
-        for column in ["open", "high", "low", "close"]:
-            df[column] = pd.to_numeric(
-                df[column], errors="coerce"
-            )
-
-        df = df.dropna().sort_values("datetime")
-
-        # Use completed candles only
-        now_utc = datetime.now(timezone.utc)
-
-        cutoff = pd.Timestamp(
-            now_utc - timedelta(seconds=60)
-        )
-
-        df = df[df["datetime"] <= cutoff]
-
-        if len(df) < 30:
-            return None
-
-        # Reject old data
-        latest_candle = df.iloc[-1]["datetime"]
-
-        if (
-            pd.Timestamp(now_utc) - latest_candle
-        ).total_seconds() > 150:
-            return None
-
-        return df.reset_index(drop=True)
-
-    except Exception as error:
-        # The message can include the request URL, which contains the API key
-        logging.error("%s data error: %s", pair, type(error).__name__)
-        return None
-
-
-# ================= TECHNICAL ANALYSIS =================
-
-def analyze_pair(pair, df):
+    except requests.RequestException as exc:
+        raise OTCFeedError(f"OTCFeed connection failed: {exc}") from exc
 
     try:
-        close = df["close"]
+        payload = response.json()
+    except ValueError as exc:
+        raise OTCFeedError(f"OTCFeed returned a non-JSON response (HTTP {response.status_code}).") from exc
 
-        # EMA
-        df["EMA9"] = close.ewm(
-            span=9, adjust=False
-        ).mean()
+    if not response.ok or payload.get("ok") is False:
+        code = payload.get("code", "api_error")
+        message = payload.get("error", response.text[:250])
+        raise OTCFeedError(f"OTCFeed HTTP {response.status_code} ({code}): {message}")
 
-        df["EMA21"] = close.ewm(
-            span=21, adjust=False
-        ).mean()
+    return payload
 
-        # RSI using Wilder smoothing
-        delta = close.diff()
 
-        gain = delta.clip(lower=0)
-        loss = -delta.clip(upper=0)
-
-        avg_gain = gain.ewm(
-            alpha=1/14,
-            adjust=False,
-            min_periods=14
-        ).mean()
-
-        avg_loss = loss.ewm(
-            alpha=1/14,
-            adjust=False,
-            min_periods=14
-        ).mean()
-
-        rs = avg_gain / avg_loss.replace(0, float("nan"))
-
-        df["RSI"] = 100 - (100 / (1 + rs))
-
-        last = df.iloc[-1]
-        previous = df.iloc[-2]
-
-        rsi = last["RSI"]
-
-        if pd.isna(rsi):
-            return None
-
-        bullish_candle = last["close"] > last["open"]
-        bearish_candle = last["close"] < last["open"]
-
-        # CALL conditions
+def get_quotex_otc_symbol(symbol: str) -> dict:
+    """Validate the symbol against OTCFeed's Quotex symbol directory."""
+    payload = api_get("/v1/symbols")
+    wanted = symbol.upper().strip()
+    for item in payload.get("symbols", []):
         if (
-            last["EMA9"] > last["EMA21"]
-            and 52 <= rsi <= 68
-            and bullish_candle
-            and last["close"] > previous["close"]
+            str(item.get("symbol", "")).upper() == wanted
+            and str(item.get("broker", "")).lower() == "quotex"
+            and wanted.endswith("_OTC")
         ):
+            if item.get("locked") is True:
+                raise OTCFeedError(
+                    f"{wanted} is locked by the current OTCFeed plan. Free access is limited to 5 different pairs per day."
+                )
+            return item
+    raise OTCFeedError(
+        f"{wanted} was not found in the available Quotex OTC symbols. Use /pairs to see available pairs."
+    )
 
-            strength = (
-                abs(last["EMA9"] - last["EMA21"])
-                / last["close"] * 10000
-            ) + abs(rsi - 50)
 
-            return {
-                "pair": pair,
-                "direction": "CALL",
-                "rsi": round(rsi, 2),
-                "strength": strength
-            }
+def calculate_signal(symbol: str) -> str:
+    market = get_quotex_otc_symbol(symbol)
+    # OTCFeed symbols are case-sensitive (EURUSD_otc), so use its spelling.
+    symbol = market["symbol"]
 
-        # PUT conditions
-        if (
-            last["EMA9"] < last["EMA21"]
-            and 32 <= rsi <= 48
-            and bearish_candle
-            and last["close"] < previous["close"]
-        ):
-
-            strength = (
-                abs(last["EMA9"] - last["EMA21"])
-                / last["close"] * 10000
-            ) + abs(50 - rsi)
-
-            return {
-                "pair": pair,
-                "direction": "PUT",
-                "rsi": round(rsi, 2),
-                "strength": strength
-            }
-
-        return None
-
-    except Exception as error:
-        logging.error(
-            "%s analysis error: %s", pair, error
+    status = str(market.get("status", "UNKNOWN")).upper()
+    if status != "LIVE":
+        raise OTCFeedError(
+            f"{symbol} is not confirmed LIVE right now (feed status: {status}). No signal sent."
         )
-        return None
 
+    if market.get("live") is False:
+        raise OTCFeedError(f"{symbol} has no price update in the last 30 seconds. No signal sent.")
 
-# ================= SCAN REAL FOREX =================
+    payload = api_get(
+        "/v1/candles",
+        {"symbol": symbol, "broker": "quotex", "tf": "2m", "limit": 100},
+    )
+    candles = payload.get("candles", [])
+    candles = [c for c in candles if c.get("complete") is True]
 
-async def scan_real_market():
+    if len(candles) < 35:
+        raise OTCFeedError(
+            f"Not enough completed 2-minute candles for {symbol} (received {len(candles)})."
+        )
 
-    if not real_market_open():
-        return None, "MARKET_CLOSED"
+    df = pd.DataFrame(candles).sort_values("time").drop_duplicates("time")
+    for col in ("open", "high", "low", "close"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close"])
 
-    semaphore = asyncio.Semaphore(3)
-    missing = []
+    if len(df) < 35:
+        raise OTCFeedError("Not enough clean candle data. No signal sent.")
 
-    async def scan_one(pair):
+    now_utc = datetime.now(timezone.utc).timestamp()
+    last = df.iloc[-1]
+    candle_age = now_utc - float(last["time"])
+    if candle_age > 240 or candle_age < 0:
+        raise OTCFeedError(
+            f"Latest completed candle is stale ({int(max(candle_age, 0))} seconds old). No signal sent."
+        )
 
-        async with semaphore:
-            df = await asyncio.to_thread(
-                get_pair_data, pair
-            )
+    close = df["close"]
+    ema9 = close.ewm(span=9, adjust=False).mean()
+    ema21 = close.ewm(span=21, adjust=False).mean()
 
-            if df is None:
-                missing.append(pair)
-                return None
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    rs = gain / loss.replace(0, pd.NA)
+    rsi = 100 - (100 / (1 + rs))
+    latest_rsi = float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0
 
-            return analyze_pair(pair, df)
-
-    results = await asyncio.gather(
-        *[scan_one(pair) for pair in PAIRS]
+    # Require trend alignment, candle direction, and RSI confirmation.
+    prev = df.iloc[-2]
+    bullish = (
+        float(ema9.iloc[-1]) > float(ema21.iloc[-1])
+        and float(last["close"]) > float(last["open"])
+        and float(last["close"]) > float(prev["close"])
+        and 50 <= latest_rsi <= 68
+    )
+    bearish = (
+        float(ema9.iloc[-1]) < float(ema21.iloc[-1])
+        and float(last["close"]) < float(last["open"])
+        and float(last["close"]) < float(prev["close"])
+        and 32 <= latest_rsi <= 50
     )
 
-    signals = [
-        signal for signal in results
-        if signal is not None
-    ]
+    if bullish:
+        direction = "CALL"
+    elif bearish:
+        direction = "PUT"
+    else:
+        raise OTCFeedError(
+            f"No clear setup for {symbol}. Trend/RSI confirmation is mixed; no signal sent."
+        )
 
-    if not signals:
-        # Missing data must not look like "the market has no setup"
-        if missing:
-            return None, "INCOMPLETE_SCAN"
-        return None, "NO_SIGNAL"
+    # Next 2-minute UTC boundary; show in Pakistan time.
+    entry_epoch = (int(now_utc) // 120 + 1) * 120
+    entry_time = datetime.fromtimestamp(entry_epoch, timezone.utc).astimezone(PKT)
+    expiry_time = datetime.fromtimestamp(entry_epoch + 120, timezone.utc).astimezone(PKT)
 
-    # Strongest available signal
-    best_signal = max(
-        signals,
-        key=lambda item: item["strength"]
+    payout = market.get("payout")
+    payout_text = (
+        f"{payout.get('value')}%" if isinstance(payout, dict) and payout.get("value") is not None
+        else "not supplied by current API plan"
     )
 
-    return best_signal, "OK"
-
-
-# ================= TELEGRAM COMMANDS =================
-
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    message = (
-        "السلام علیکم!\n\n"
-        "Quotex Real Forex Signal Bot فعال ہے۔\n\n"
-        "📊 مارکیٹ: Real Forex\n"
-        "⏱ چارٹ ٹائم فریم: 1 منٹ\n"
-        "⏳ ٹریڈ ایکسپائری: 2 منٹ\n"
-        "📈 سگنل: CALL / PUT\n\n"
-        "سگنل لینے کے لیے /real لکھیں۔\n"
-        "OTC اس بوٹ میں شامل نہیں ہے۔"
+    return (
+        "📊 QUOTEX OTC SIGNAL\n\n"
+        f"Pair: {symbol}\n"
+        f"Direction: {direction}\n"
+        "Chart timeframe: 2 Minutes\n"
+        "Trade duration: 2 Minutes\n"
+        f"Entry time: {entry_time.strftime('%I:%M:%S %p')} PKT\n"
+        f"Expiry time: {expiry_time.strftime('%I:%M:%S %p')} PKT\n"
+        f"RSI(14): {latest_rsi:.1f}\n"
+        f"OTCFeed status: {status}\n"
+        f"Payout: {payout_text}\n\n"
+        "Note: This is an indicator-based setup, not a guaranteed result. "
+        "Check the Quotex chart at entry; skip if the price/feed has changed."
     )
 
-    await update.message.reply_text(message)
 
-
-async def help_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "📌 بوٹ کمانڈز:\n\n"
-        "/start - بوٹ شروع کریں\n"
-        "/real - Real Forex سگنل حاصل کریں\n"
-        "/help - مدد\n\n"
-        "صرف Real Forex مارکیٹ اسکین ہوتی ہے۔"
+        "Assalam-o-Alaikum! Quotex OTC Signal Bot connected.\n\n"
+        "Commands:\n"
+        "/pairs - available Quotex OTC pairs\n"
+        "/signal EURUSD_otc - analyze one OTC pair\n"
+        "/help - show help\n\n"
+        "Signals are generated only when the feed reports LIVE data and the setup passes filters."
     )
 
 
-async def real_signal(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    status_message = await update.message.reply_text(
-        "🔎 Real Forex کے 28 پیئرز اسکین ہو رہے ہیں...\n"
-        "براہِ کرم انتظار کریں۔"
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Use:\n"
+        "/pairs\n"
+        "/signal EURUSD_otc\n\n"
+        "Only Quotex OTC symbols ending in _otc are accepted. "
+        "The bot uses completed 2-minute candles and does not force a signal when conditions are unclear."
     )
 
-    signal, status = await scan_real_market()
 
-    if status == "MARKET_CLOSED":
+async def pairs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        payload = await asyncio.to_thread(api_get, "/v1/symbols")
+        available = []
+        for item in payload.get("symbols", []):
+            sym = str(item.get("symbol", ""))
+            if (
+                str(item.get("broker", "")).lower() == "quotex"
+                and sym.lower().endswith("_otc")
+                and item.get("locked") is not True
+            ):
+                available.append(f"• {sym} — {item.get('status', 'UNKNOWN')}")
+        if not available:
+            msg = "No unlocked Quotex OTC pairs were returned for this API key."
+        else:
+            msg = "Available Quotex OTC pairs:\n\n" + "\n".join(available[:80])
+        await update.message.reply_text(msg)
+    except OTCFeedError as exc:
+        await update.message.reply_text(f"API error: {exc}")
 
-        await status_message.edit_text(
-            "⛔ Real Forex مارکیٹ بند ہے۔\n"
-            "مارکیٹ کھلنے پر دوبارہ /real لکھیں۔"
-        )
+
+async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Example: /signal EURUSD_otc")
         return
 
-    if status == "INCOMPLETE_SCAN":
-
-        await status_message.edit_text(
-            "⚠️ اسکین مکمل نہیں ہوا: تمام 28 پیئرز کا ڈیٹا نہیں ملا۔\n"
-            "Twelve Data کے API credits چیک کریں۔"
-        )
+    symbol = context.args[0].upper().strip()
+    if not re.fullmatch(r"[A-Z0-9]+_OTC", symbol):
+        await update.message.reply_text("Please enter a valid OTC symbol, e.g. /signal EURUSD_otc")
         return
 
-    if status == "NO_SIGNAL":
-
-        await status_message.edit_text(
-            "⚠️ فی الحال کوئی مضبوط سگنل نہیں ملا۔\n"
-            "غلط یا کمزور سگنل دینے کے بجائے "
-            "مزید انتظار کریں۔"
-        )
-        return
-
-    # Entry time: next full minute in Pakistan
-    now = datetime.now(PKT)
-
-    entry = now.replace(
-        second=0,
-        microsecond=0
-    ) + timedelta(minutes=1)
-
-    expiry = entry + timedelta(
-        minutes=EXPIRY_MINUTES
-    )
-
-    # Avoid sending a signal with a stale entry time
-    if entry <= datetime.now(PKT):
-        await status_message.edit_text(
-            "⚠️ اسکین میں تاخیر ہوئی۔ دوبارہ /real لکھیں۔"
-        )
-        return
-
-    message = (
-        "📊 QUOTEX REAL FOREX SIGNAL\n\n"
-        f"💱 Pair: {signal['pair']}\n"
-        f"📈 Direction: {signal['direction']}\n"
-        f"⏱ Chart: 1 Minute\n"
-        f"⏳ Expiry: 2 Minutes\n\n"
-        f"🕒 Entry Time: {entry.strftime('%I:%M:%S %p')}\n"
-        f"🕒 Expiry Time: {expiry.strftime('%I:%M:%S %p')}\n"
-        f"📉 RSI: {signal['rsi']}\n\n"
-        "⚠️ نوٹ: یہ Twelve Data کے مارکیٹ ڈیٹا پر "
-        "مبنی تجزیہ ہے، Quotex کا براہِ راست پرائیویٹ "
-        "فیڈ نہیں۔ ٹریڈ سے پہلے Quotex چارٹ پر قیمت "
-        "اور سمت کی تصدیق کریں۔"
-    )
-
-    await status_message.edit_text(message)
+    await update.message.reply_text(f"{symbol} ka 2-minute chart analyze ho raha hai...")
+    try:
+        result = await asyncio.to_thread(calculate_signal, symbol)
+        await update.message.reply_text(result)
+    except OTCFeedError as exc:
+        await update.message.reply_text(f"Signal nahi bheja gaya:\n{exc}")
+    except Exception:
+        log.exception("Unexpected signal error")
+        await update.message.reply_text("Unexpected error. Railway Logs check karein; koi signal issue nahi kiya gaya.")
 
 
-# ================= MAIN =================
-
-def main():
-
-    if not BOT_TOKEN:
-        raise ValueError(
-            "TELEGRAM_BOT_TOKEN environment variable missing"
-        )
-
-    if not TWELVE_DATA_KEY:
-        raise ValueError(
-            "TWELVE_DATA_KEY environment variable missing"
-        )
-
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .build()
-    )
-
-    app.add_handler(
-        CommandHandler("start", start)
-    )
-
-    app.add_handler(
-        CommandHandler("help", help_command)
-    )
-
-    app.add_handler(
-        CommandHandler("real", real_signal)
-    )
-
-    logging.info("Real Forex Telegram Bot Started")
-
-    app.run_polling()
+def main() -> None:
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("pairs", pairs))
+    app.add_handler(CommandHandler("signal", signal))
+    log.info("Quotex OTC Telegram bot is starting")
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
